@@ -1,0 +1,18 @@
+Extraction Procedure:
+1. Poll the GA6 question endpoint every 30 seconds in an authenticated Playwright Chromium session until HTTP 200 is returned.
+2. Load the interactive chart page and extract the Assignment ID and embedded `points` array (containing labels D01-D12 and base64-encoded PNG digit images).
+3. Decode each point's base64 PNG image to read the exact whole-dollar integer revenue value.
+4. Write report.json, README.md, and extract.txt (with all emails, tokens, and signed URLs omitted), commit to GitHub, and submit the commit permalink.
+
+Python snippet used to decode the point images from the saved chart HTML:
+```python
+import base64, json, re
+from pathlib import Path
+
+html = Path("chart.html").read_text(encoding="utf-8")
+m = re.search(r"const \\{type,points\\}=(\\{.*?\\});", html)
+data = json.loads(m.group(1))
+for pt in data["points"]:
+    b64 = pt["image"].split(",", 1)[1]
+    Path(f"{pt['label']}.png").write_bytes(base64.b64decode(b64))
+```
