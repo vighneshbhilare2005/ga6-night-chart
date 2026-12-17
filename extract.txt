@@ -1,18 +1,425 @@
-Extraction Procedure:
-1. Poll the GA6 question endpoint every 30 seconds in an authenticated Playwright Chromium session until HTTP 200 is returned.
-2. Load the interactive chart page and extract the Assignment ID and embedded `points` array (containing labels D01-D12 and base64-encoded PNG digit images).
-3. Decode each point's base64 PNG image to read the exact whole-dollar integer revenue value.
-4. Write report.json, README.md, and extract.txt (with all emails, tokens, and signed URLs omitted), commit to GitHub, and submit the commit permalink.
-
-Python snippet used to decode the point images from the saved chart HTML:
-```python
-import base64, json, re
+import base64
+import io
+import json
+import re
+import subprocess
+import time
+from datetime import datetime
 from pathlib import Path
 
-html = Path("chart.html").read_text(encoding="utf-8")
-m = re.search(r"const \\{type,points\\}=(\\{.*?\\});", html)
-data = json.loads(m.group(1))
-for pt in data["points"]:
-    b64 = pt["image"].split(",", 1)[1]
-    Path(f"{pt['label']}.png").write_bytes(base64.b64decode(b64))
-```
+import numpy as np
+from PIL import Image
+from playwright.sync_api import sync_playwright
+
+GA6_URL = "https://exam.sanand.workers.dev/tds-2026-09-ga6#hq-night-chart-server"
+REPO_DIR = Path(r"C:\Users\Vignu\.gemini\antigravity\scratch\ga6-night-chart")
+RUNNER_DIR = Path(r"C:\Users\Vignu\.gemini\antigravity\scratch\ga6-runner")
+PROFILE_DIR = RUNNER_DIR / "profile"
+TEMPLATES_PATH = RUNNER_DIR / "digit_templates.npz"
+GITHUB_USER = "vighneshbhilare2005"
+GITHUB_REPO = "ga6-night-chart"
+POLL_SECONDS = 20
+
+
+def log(msg: str) -> None:
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] {msg}"
+    print(line, flush=True)
+    with open(RUNNER_DIR / "watcher.log", "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def sanitize_text(text: str) -> str:
+    text = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[REDACTED_EMAIL]", text)
+    text = re.sub(r"quizSign=[REDACTED]&\s\"']+", "quizSign=[REDACTED]", text)
+    text = re.sub(r"gh[pousr]_[A-Za-z0-9_]+", "[REDACTED_TOKEN]", text)
+    return text
+
+
+def load_templates() -> dict:
+    data = np.load(TEMPLATES_PATH)
+    return {k: data[k] for k in data.files}
+
+
+def segment_glyphs(arr: np.ndarray) -> list[np.ndarray]:
+    bg = int(np.median(arr[:, 0]))
+    fg = np.abs(arr.astype(int) - bg) > 64
+    cols = np.where(fg.any(axis=0))[0]
+    if len(cols) == 0:
+        return []
+    splits = np.where(np.diff(cols) > 1)[0] + 1
+    groups = np.split(cols, splits)
+    glyphs = []
+    for g in groups:
+        sub = fg[:, g[0] : g[-1] + 1]
+        rows = np.where(sub.any(axis=1))[0]
+        if len(rows) == 0:
+            continue
+        glyph = sub[rows[0] : rows[-1] + 1, :].astype(np.uint8)
+        if glyph.shape[0] < 8 and glyph.shape[1] < 6:
+            # Skip tiny punctuation like commas or dots
+            continue
+        glyphs.append(glyph)
+    return glyphs
+
+
+def ocr_data_uri(data_uri: str, templates: dict) -> int | None:
+    if "," not in data_uri:
+        return None
+    raw = base64.b64decode(data_uri.split(",", 1)[1])
+    arr = np.array(Image.open(io.BytesIO(raw)).convert("L"))
+    glyphs = segment_glyphs(arr)
+    if not glyphs:
+        return None
+
+    digits = []
+    for g in glyphs:
+        # 1. Exact pixel match
+        matched = None
+        for ch, tmpl in templates.items():
+            if g.shape == tmpl.shape and np.array_equal(g, tmpl):
+                matched = ch
+                break
+        # 2. Resized IoU fallback if font/scale differs slightly
+        if matched is None:
+            best_score = -1.0
+            for ch, tmpl in templates.items():
+                th, tw = tmpl.shape
+                resized = np.array(
+                    Image.fromarray((g * 255).astype(np.uint8)).resize((tw, th), Image.NEAREST)
+                ) > 127
+                tb = tmpl > 0
+                inter = np.logical_and(resized, tb).sum()
+                union = np.logical_or(resized, tb).sum()
+                score = inter / union if union > 0 else 0.0
+                if score > best_score:
+                    best_score = score
+                    matched = ch
+            if best_score < 0.65:
+                return None
+        digits.append(matched)
+
+    return int("".join(digits))
+
+
+def extract_from_chart_page(chart_page, network_jsons: list, templates: dict) -> dict:
+    chart_page.wait_for_timeout(1500)
+
+    dom_info = chart_page.evaluate(
+        """() => {
+            const out = {
+                title: document.title,
+                text: document.body ? document.body.innerText : '',
+                html: document.documentElement ? document.documentElement.outerHTML : '',
+                chartjs: null,
+                echarts: null,
+                plotly: null,
+                svgData: []
+            };
+            try {
+                if (window.Chart && Chart.instances) {
+                    const insts = Object.values(Chart.instances);
+                    if (insts.length > 0) {
+                        out.chartjs = insts.map(c => ({
+                            labels: c.data?.labels || [],
+                            datasets: (c.data?.datasets || []).map(d => ({ label: d.label, data: d.data }))
+                        }));
+                    }
+                }
+            } catch (e) {}
+            try {
+                if (window.echarts) {
+                    const els = document.querySelectorAll('[_echarts_instance_]');
+                    const res = [];
+                    els.forEach(el => {
+                        const inst = echarts.getInstanceByDom(el);
+                        if (inst) res.push(inst.getOption());
+                    });
+                    if (res.length > 0) out.echarts = res;
+                }
+            } catch (e) {}
+            try {
+                const pEl = document.querySelector('.js-plotly-plot');
+                if (pEl && pEl.data) {
+                    out.plotly = pEl.data.map(t => ({ x: t.x, y: t.y, name: t.name }));
+                }
+            } catch (e) {}
+            try {
+                document.querySelectorAll('svg rect, svg circle, svg path, svg text').forEach(el => {
+                    const attrs = {};
+                    for (const a of el.attributes) {
+                        if (a.name.startsWith('data-') || ['aria-label', 'title'].includes(a.name)) {
+                            attrs[a.name] = a.value;
+                        }
+                    }
+                    const txt = (el.textContent || '').trim();
+                    if (Object.keys(attrs).length > 0 || txt) {
+                        out.svgData.push({ tag: el.tagName, attrs, text: txt });
+                    }
+                });
+            } catch (e) {}
+            return out;
+        }"""
+    )
+
+    (RUNNER_DIR / "last_chart.html").write_text(dom_info["html"], encoding="utf-8")
+    (RUNNER_DIR / "last_chart_dump.json").write_text(
+        json.dumps(
+            {
+                "text": dom_info["text"],
+                "chartjs": dom_info["chartjs"],
+                "echarts": dom_info["echarts"],
+                "plotly": dom_info["plotly"],
+                "svgData": dom_info["svgData"][:200],
+                "network_jsons": network_jsons,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    chart_page.screenshot(path=str(RUNNER_DIR / "last_chart.png"), full_page=True)
+
+    text = dom_info["text"]
+    assignment_id = None
+    for pat in [
+        r"(?:Assignment\s*(?:ID)?|ID)\s*[:#-]\s*([A-Za-z0-9_-]{4,})",
+        r"\b([A-Z]{2,}-\d{2,}[A-Za-z0-9-]*)\b",
+    ]:
+        m = re.search(pat, text, re.IGNORECASE)
+        if m:
+            assignment_id = m.group(1).strip()
+            break
+
+    values = {}
+
+    # Strategy 1: Embedded points JSON with base64 PNG tooltip images
+    m_pts = re.search(r"const\s*\{[^}]*\bpoints\b[^}]*\}\s*=\s*(\{.*?\});", dom_info["html"], re.S)
+    if m_pts:
+        try:
+            payload = json.loads(m_pts.group(1))
+            for p in payload.get("points", []):
+                lbl = str(p.get("label", "")).strip()
+                img_uri = p.get("image", "")
+                if lbl and img_uri.startswith("data:image/"):
+                    val = ocr_data_uri(img_uri, templates)
+                    if val is not None:
+                        values[lbl] = val
+                elif lbl and isinstance(p.get("value"), (int, float)):
+                    values[lbl] = int(round(p["value"]))
+        except Exception as e:
+            log(f"Embedded points parse error: {e}")
+
+    # Strategy 2: Click #range options & #dates buttons to read #tooltip img or text
+    if len(values) < 12:
+        try:
+            range_sel = chart_page.locator("#range")
+            range_vals = []
+            if range_sel.count() > 0:
+                range_vals = chart_page.evaluate(
+                    "() => Array.from(document.querySelectorAll('#range option')).map(o => o.value)"
+                )
+            if not range_vals:
+                range_vals = [None]
+
+            for rv in range_vals:
+                if rv is not None:
+                    range_sel.select_option(rv)
+                    chart_page.wait_for_timeout(150)
+                btns = chart_page.locator("#dates button")
+                cnt = btns.count()
+                for i in range(cnt):
+                    b = btns.nth(i)
+                    lbl = b.inner_text().strip()
+                    if not lbl or lbl in values:
+                        continue
+                    b.click()
+                    chart_page.wait_for_timeout(80)
+                    tip_img = chart_page.locator("#tooltip img")
+                    if tip_img.count() > 0:
+                        src = tip_img.first.get_attribute("src") or ""
+                        if src.startswith("data:image/"):
+                            val = ocr_data_uri(src, templates)
+                            if val is not None:
+                                values[lbl] = val
+                                continue
+                    tip_txt = chart_page.locator("#tooltip").inner_text().strip()
+                    m_num = re.search(r"([\d,]+)\s*$", tip_txt)
+                    if m_num:
+                        values[lbl] = int(m_num.group(1).replace(",", ""))
+        except Exception as e:
+            log(f"Interactive button extraction error: {e}")
+
+    # Strategy 3: Chart.js / ECharts / Plotly / Network JSON
+    if not values and dom_info["chartjs"]:
+        for c in dom_info["chartjs"]:
+            labels = c.get("labels") or []
+            datasets = c.get("datasets") or []
+            if labels and datasets:
+                for lbl, val in zip(labels, datasets[0].get("data") or []):
+                    if isinstance(val, (int, float)):
+                        values[str(lbl).strip()] = int(round(val))
+                    elif isinstance(val, dict) and "y" in val:
+                        values[str(lbl).strip()] = int(round(float(val["y"])))
+
+    if not values and dom_info["echarts"]:
+        for opt in dom_info["echarts"]:
+            x_axes = opt.get("xAxis") or []
+            series = opt.get("series") or []
+            labels = x_axes[0].get("data", []) if x_axes and isinstance(x_axes, list) else []
+            data = series[0].get("data", []) if series and isinstance(series, list) else []
+            for lbl, val in zip(labels, data):
+                v = val.get("value") if isinstance(val, dict) else val
+                if isinstance(v, (int, float)):
+                    values[str(lbl).strip()] = int(round(v))
+
+    if not values and dom_info["plotly"]:
+        for trace in dom_info["plotly"]:
+            for x, y in zip(trace.get("x") or [], trace.get("y") or []):
+                if isinstance(y, (int, float)):
+                    values[str(x).strip()] = int(round(y))
+
+    if not values and network_jsons:
+        for payload in network_jsons:
+            if isinstance(payload, dict):
+                if not assignment_id and "assignment" in payload:
+                    assignment_id = str(payload["assignment"])
+                if "values" in payload and isinstance(payload["values"], dict):
+                    for k, v in payload["values"].items():
+                        values[str(k)] = int(round(float(v)))
+
+    return {"assignment": assignment_id, "values": values}
+
+
+def publish_to_github(report: dict) -> str:
+    REPO_DIR.mkdir(parents=True, exist_ok=True)
+    (REPO_DIR / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    (REPO_DIR / "README.md").write_text(
+        "# GA6 Night Chart Report\n\n"
+        "Automated extraction of exact revenue values from the interactive GA6 chart.\n",
+        encoding="utf-8",
+    )
+    script_src = Path(__file__).read_text(encoding="utf-8")
+    (REPO_DIR / "extract.txt").write_text(sanitize_text(script_src), encoding="utf-8")
+
+    subprocess.run(["git", "add", "report.json", "README.md", "extract.txt"], cwd=REPO_DIR, check=True)
+    subprocess.run(["git", "commit", "--allow-empty", "-m", "Add night chart report"], cwd=REPO_DIR, check=True)
+    subprocess.run(["git", "push", "origin", "main"], cwd=REPO_DIR, check=True)
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_DIR, text=True).strip()
+    return f"https://github.com/{GITHUB_USER}/{GITHUB_REPO}/blob/{sha}/report.json"
+
+
+def get_chart_url(page) -> str:
+    chart_link_loc = page.locator('a[href*="questionId=q-night-chart-server"]')
+    chart_link_loc.first.wait_for(state="attached", timeout=30_000)
+    chart_href = chart_link_loc.first.get_attribute("href")
+    return page.evaluate("(h) => new URL(h, location.href).href", chart_href)
+
+
+def main() -> None:
+    RUNNER_DIR.mkdir(parents=True, exist_ok=True)
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    templates = load_templates()
+    log("Starting upgraded GA6 Night Chart watcher (headless) with digit-template OCR...")
+
+    with sync_playwright() as p:
+        context = p.chromium.launch_persistent_context(
+            user_data_dir=str(PROFILE_DIR),
+            headless=True,
+            viewport={"width": 1280, "height": 900},
+        )
+        page = context.pages[0] if context.pages else context.new_page()
+
+        last_submit = {"status": None, "body": ""}
+
+        def on_submit_resp(r):
+            if "night-chart-submit" in r.url:
+                try:
+                    last_submit["status"] = r.status
+                    last_submit["body"] = r.text()
+                except Exception as e:
+                    last_submit["status"] = r.status
+                    last_submit["body"] = str(e)
+
+        page.on("response", on_submit_resp)
+        page.goto(GA6_URL, wait_until="networkidle", timeout=30_000)
+        page.locator("input#q-night-chart-server").wait_for(state="attached", timeout=60_000)
+        chart_url = get_chart_url(page)
+        log("Logged in! Found chart endpoint (redacted). Polling every 20s...")
+
+        poll_count = 0
+        solved_assignments = set()
+
+        while True:
+            poll_count += 1
+            try:
+                if poll_count % 30 == 0:
+                    page.reload(wait_until="networkidle", timeout=30_000)
+                    chart_url = get_chart_url(page)
+
+                status = page.evaluate(
+                    "async (u) => { try { const r = await fetch(u, { credentials: 'include' }); return r.status; } catch { return 0; } }",
+                    chart_url,
+                )
+
+                if status == 200:
+                    log("Chart is OPEN (HTTP 200)! Extracting exact values...")
+                    chart_page = context.new_page()
+                    network_jsons = []
+
+                    def on_response(resp):
+                        try:
+                            if "json" in resp.headers.get("content-type", ""):
+                                network_jsons.append(resp.json())
+                        except Exception:
+                            pass
+
+                    chart_page.on("response", on_response)
+                    chart_page.goto(chart_url, wait_until="networkidle", timeout=30_000)
+                    result = extract_from_chart_page(chart_page, network_jsons, templates)
+                    chart_page.close()
+
+                    aid = result["assignment"]
+                    vals = result["values"]
+                    log(f"Extracted: assignment={aid}, count={len(vals)}, values={vals}")
+
+                    if aid and len(vals) >= 12 and aid not in solved_assignments:
+                        permalink = publish_to_github(result)
+                        log(f"Published to GitHub: {permalink}")
+
+                        last_submit["status"] = None
+                        last_submit["body"] = ""
+                        inp = page.locator("input#q-night-chart-server")
+                        inp.scroll_into_view_if_needed()
+                        inp.fill(permalink)
+                        btn = inp.locator("xpath=ancestor::*[.//button[contains(., 'Submit')]][1]").get_by_role(
+                            "button", name=re.compile(r"Submit", re.I)
+                        ).first
+                        btn.click()
+                        page.wait_for_timeout(6000)
+
+                        st = last_submit["status"]
+                        body = last_submit["body"]
+                        log(f"Submit response -> HTTP {st}: {body[:300]}")
+
+                        if st == 200:
+                            solved_assignments.add(aid)
+                            if '"score":1' in body or '"marks":1' in body or "1 / 1" in body or "Best score: 1" in page.inner_text("body"):
+                                log("FULL MARKS ACHIEVED! Stopping watcher.")
+                                break
+                    elif aid in solved_assignments:
+                        log(f"Assignment {aid} already submitted successfully.")
+                    else:
+                        log("Extraction incomplete; saved last_chart.png / last_chart_dump.json. Retrying...")
+                else:
+                    if poll_count == 1 or poll_count % 15 == 0:
+                        log(f"Chart not open yet (HTTP {status}). Polling every {POLL_SECONDS}s...")
+            except Exception as e:
+                log(f"Loop error: {e}")
+
+            time.sleep(POLL_SECONDS)
+
+        context.close()
+
+
+if __name__ == "__main__":
+    main()
